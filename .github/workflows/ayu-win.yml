@@ -103,6 +103,10 @@ jobs:
           git config --global user.email "ci@example.com"
           git config --global user.name "ci"
           git config --global core.longpaths true
+                    $p = "$env:TBUILD\tdesktop\Telegram\build\prepare\prepare.py"
+          $old = 'cargo add --path ..\\wallet-engine'
+          $fix = '%THIRDPARTY_DIR%\\msys64\\usr\\bin\\sed -i "s/=1[.]0[.]229/=1.0.230/" ..\\wallet-engine\\Cargo.toml'
+          [IO.File]::WriteAllText($p, [IO.File]::ReadAllText($p).Replace($old, "$fix`n    $old"))
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $bat = "$env:RUNNER_TEMP\libs.bat"
           @(
