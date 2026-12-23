@@ -34,7 +34,10 @@ patch(H, "void markInjectedAsDeleted(not_null<History*> history);\n",
       "void ForgetCachedMessages(\n"
       "\tnot_null<History*> history,\n"
       "\tconst QVector<MTPint> &ids);\n"
-      "void ForgetCachedChat(not_null<PeerData*> peer);\n")
+      "void ForgetCachedChat(not_null<PeerData*> peer);\n"
+      "void CacheViewed(\n"
+      "\tnot_null<History*> history,\n"
+      "\tconst QVector<MTPMessage> &slice);\n")
 
 # пустой чат тоже получает удалённые сообщения
 patch(CPP, "|| minId <= 0\n", "|| (minId <= 0 && !slice.isEmpty())\n")
@@ -48,7 +51,7 @@ patch(CPP, '#include "main/main_session.h"\n',
       '#include "data/data_histories.h"\n'
       '#include "data/data_user.h"\n'
       '#include "data/data_media_types.h"\n'
-	  '#include "data/data_file_origin.h"\n'
+      '#include "data/data_file_origin.h"\n'
       '#include "ayu/data/ayu_database.h"\n'
       '#include "base/unixtime.h"\n\n'
       '#include <QtCore/QSaveFile>\n'
@@ -114,6 +117,46 @@ void UpdateKeptChat(not_null<PeerData*> peer, bool keep) {
 		file.write(QJsonDocument(root).toJson());
 		file.commit();
 	}
+}
+
+void RestoreKeptChat(not_null<Main::Session*> session, ID dialogId) {
+	if (dialogId <= 0 || dialogId == AccountId(session)) {
+		return; // groups, channels and Saved Messages
+	}
+	const auto bare = uint64(dialogId);
+	const auto self = QString::number(session->userId().bare);
+	const auto data = ReadKeptChats().value(self).toObject()
+		.value(QString::number(bare)).toObject();
+	const auto user = session->data().user(UserId(bare));
+	const auto history = session->data().history(user->id);
+	if (history->lastMessage()) {
+		return;
+	}
+	if (!user->isLoaded() && !data.isEmpty()) {
+		user->setName(
+			data.value(u"first"_q).toString(),
+			data.value(u"last"_q).toString(),
+			QString(),
+			data.value(u"username"_q).toString());
+		user->setAccessHash(
+			data.value(u"hash"_q).toString().toULongLong());
+		user->setLoadedStatus(PeerData::LoadedStatus::Normal);
+	} else if (!user->isLoaded()) {
+		user->setName(
+			u"Deleted chat"_q,
+			QString::number(bare),
+			QString(),
+			QString());
+	}
+	session->data().histories().requestDialogEntry(history, [=] {
+		if (!history->folderKnown()) {
+			history->clearFolder();
+		}
+		if (history->isEmpty() && !history->lastMessage()) {
+			history->addOlderSlice(QVector<MTPMessage>());
+		}
+		history->updateChatListExistence();
+	});
 }
 
 // Downloads media at once: after deletion there is nothing to download.
@@ -275,16 +318,25 @@ void Reconcile(
 	session->api().request(MTPmessages_GetMessages(
 		MTP_vector<MTPInputMessage>(inputs)
 	)).done([=](const MTPmessages_Messages &result) {
+		auto found = base::flat_set<ID>();
 		result.match([](const MTPDmessages_messagesNotModified &) {
 		}, [&](const auto &data) {
+			const auto userId = AccountId(session);
 			for (const auto &message : data.vmessages().v) {
-				if (message.type() == mtpc_messageEmpty) {
-					AyuDatabase::promoteCachedMessage(
-						AccountId(session),
-						IdFromMessage(message).bare);
+				if (message.type() != mtpc_messageEmpty) {
+					continue;
+				}
+				const auto id = IdFromMessage(message).bare;
+				const auto rows = AyuDatabase::getCachedMessage(userId, id);
+				if (!rows.empty()
+					&& AyuDatabase::promoteCachedMessage(userId, id)) {
+					found.emplace(rows.front().dialogId);
 				}
 			}
 		});
+		for (const auto dialogId : found) {
+			RestoreKeptChat(session, dialogId); // show at once
+		}
 		base::call_delayed(kReconcileDelay, session.get(), [=] {
 			Reconcile(session, ids, till);
 		});
@@ -306,48 +358,12 @@ void ForgetKeptChat(not_null<PeerData*> peer) {
 }
 
 void RestoreKeptChats(not_null<Main::Session*> session) {
-	const auto self = QString::number(session->userId().bare);
-	const auto account = ReadKeptChats().value(self).toObject();
-	const ID userId = session->userId().bare & PeerId::kChatTypeMask;
 	auto delay = crl::time(0);
-	for (const auto dialogId : AyuDatabase::getDialogsWithDeletedMessages(userId)) {
-		if (dialogId <= 0 || dialogId == userId) {
-			continue; // groups, channels and Saved Messages
-		}
-		const auto bare = uint64(dialogId);
-		const auto data = account.value(QString::number(bare)).toObject();
+	for (const auto dialogId
+			: AyuDatabase::getDialogsWithDeletedMessages(AccountId(session))) {
 		delay += kRestoreDelay;
 		base::call_delayed(delay, session.get(), [=] {
-			const auto user = session->data().user(UserId(bare));
-			const auto history = session->data().history(user->id);
-			if (history->lastMessage()) {
-				return;
-			}
-			if (!user->isLoaded() && !data.isEmpty()) {
-				user->setName(
-					data.value(u"first"_q).toString(),
-					data.value(u"last"_q).toString(),
-					QString(),
-					data.value(u"username"_q).toString());
-				user->setAccessHash(
-					data.value(u"hash"_q).toString().toULongLong());
-				user->setLoadedStatus(PeerData::LoadedStatus::Normal);
-			} else if (!user->isLoaded()) {
-				user->setName(
-					u"Deleted chat"_q,
-					QString::number(bare),
-					QString(),
-					QString());
-			}
-			session->data().histories().requestDialogEntry(history, [=] {
-				if (!history->folderKnown()) {
-					history->clearFolder();
-				}
-				if (history->isEmpty() && !history->lastMessage()) {
-					history->addOlderSlice(QVector<MTPMessage>());
-				}
-				history->updateChatListExistence();
-			});
+			RestoreKeptChat(session, dialogId);
 		});
 	}
 }
@@ -366,7 +382,10 @@ void CacheMessage(not_null<HistoryItem*> item) {
 	if (media && media->ttlSeconds()) {
 		return;
 	}
-	UpdateKeptChat(peer, true);
+	static auto remembered = base::flat_set<PeerData*>();
+	if (remembered.emplace(peer.get()).second) {
+		UpdateKeptChat(peer, true);
+	}
 	if (media) {
 		DownloadMedia(item);
 	}
@@ -377,12 +396,45 @@ void CacheMessage(not_null<HistoryItem*> item) {
 	const auto session = &item->history()->session();
 	const auto fullId = item->fullId();
 	for (const auto delay : {
+			crl::time(1000),
+			crl::time(2000),
 			crl::time(5000),
 			crl::time(30000),
 			crl::time(180000) }) {
 		base::call_delayed(delay, session, [=] {
 			if (const auto later = session->data().message(fullId)) {
 				cacheIncomingMessage(later);
+			}
+		});
+	}
+}
+
+// Saves messages loaded while a chat is being viewed, a few at a time.
+void CacheViewed(
+		not_null<History*> history,
+		const QVector<MTPMessage> &slice) {
+	const auto peer = history->peer;
+	if (!peer->isUser() || peer->isSelf()) {
+		return;
+	}
+	const auto session = &history->session();
+	const auto peerId = peer->id;
+	auto delay = crl::time(500);
+	for (const auto &message : slice) {
+		const auto id = IdFromMessage(message);
+		delay += crl::time(30);
+		base::call_delayed(delay, session, [=] {
+			const auto item = session->data().message(peerId, id);
+			if (!item || item->isDeleted()) {
+				return;
+			}
+			const auto rows = AyuDatabase::getCachedMessage(
+				AccountId(session),
+				id.bare);
+			if (rows.empty()
+				|| (rows.front().documentType != 0
+					&& rows.front().mediaPath == "/")) {
+				CacheMessage(item);
 			}
 		});
 	}
@@ -427,11 +479,10 @@ void ForgetCachedChat(not_null<PeerData*> peer) {
 void PreloadRecentMessages(not_null<Main::Session*> session) {
 	const auto since = TimeId(base::unixtime::now() - 60);
 	RestoreKeptChats(session);
-	Reconcile(
-		session,
-		std::make_shared<std::vector<int>>(
-			AyuDatabase::getCachedMessageIds(AccountId(session))),
-		0);
+	const auto ids = std::make_shared<std::vector<int>>(
+		AyuDatabase::getCachedMessageIds(AccountId(session)));
+	std::sort(ids->begin(), ids->end(), std::greater<int>()); // newest first
+	Reconcile(session, ids, 0);
 	PreloadDialogs(
 		session,
 		std::make_shared<crl::time>(0),
@@ -508,6 +559,13 @@ patch(DBH, "std::vector<ID> getDialogsWithDeletedMessages(ID userId);\n",
       "bool promoteCachedMessage(ID userId, ID messageId);\n"
       "void forgetCachedMessage(ID userId, ID messageId);\n"
       "void forgetCachedDialog(ID userId, ID dialogId);\n")
+
+# без индекса поиск в большой базе подвешивал бы программу
+patch("ayu/data/ayu_database.cpp", "\tmake_table<DeletedMessage>(\n",
+      "\tmake_index(\"idx_deleted_message_userId_messageId\",\n"
+      "\t\t\t   column<DeletedMessage>(&DeletedMessage::userId),\n"
+      "\t\t\t   column<DeletedMessage>(&DeletedMessage::messageId)),\n"
+      "\tmake_table<DeletedMessage>(\n")
 
 DB_BLOCK = r"""
 namespace AyuDatabase {
@@ -616,6 +674,14 @@ void cacheIncomingMessage(not_null<HistoryItem*> item) {
 	}
 	message.userId |= AyuDatabase::kCacheFlag;
 	AyuDatabase::addDeletedMessage(message);
+	if (message.mediaPath.size() > 1) {
+		AyuDatabase::updateDeletedMessageMedia(
+			message.userId,
+			message.dialogId,
+			message.messageId,
+			message.mediaPath,
+			message.hqThumbPath);
+	}
 	fetchDeletedMedia(item, message);
 }
 
@@ -640,5 +706,11 @@ patch(HIST, "\t\tconst QVector<MTPint> &ids,\n\t\tbool revoke) {\n",
 patch(HIST, "\t\tbool justClear,\n\t\tbool revoke) {\n",
       "\t\tbool justClear,\n\t\tbool revoke) {\n"
       "\tAyuMessages::ForgetCachedChat(history->peer);\n")
+
+# открытая (пролистанная) переписка тоже сохраняется
+for _name in ("addOlderSlice", "addNewerSlice"):
+    _head = f"void History::{_name}(const QVector<MTPMessage> &sliceFromServer) {{\n"
+    patch("history/history.cpp", _head,
+          _head + "\tAyuMessages::CacheViewed(this, sliceFromServer);\n")
 
 print("Patch applied")
