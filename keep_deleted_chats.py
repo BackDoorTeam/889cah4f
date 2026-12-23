@@ -48,6 +48,7 @@ patch(CPP, '#include "main/main_session.h"\n',
       '#include "data/data_histories.h"\n'
       '#include "data/data_user.h"\n'
       '#include "data/data_media_types.h"\n'
+	  '#include "data/data_file_origin.h"\n'
       '#include "ayu/data/ayu_database.h"\n'
       '#include "base/unixtime.h"\n\n'
       '#include <QtCore/QSaveFile>\n'
