@@ -158,5 +158,3 @@ patch(MAIN, "\t// Load current userpic and keep it loaded.\n",
       "\t\tAyuMessages::RestoreKeptChats(this);\n"
       "\t});\n\n"
       "\t// Load current userpic and keep it loaded.\n")
-
-print("Патч применён")
