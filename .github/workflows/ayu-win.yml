@@ -259,7 +259,8 @@ jobs:
 
       - name: Restore source timestamps
         run: python "$env:TBUILD\tdesktop\.github\scripts\source_mtime.py" restore "$env:TBUILD\tdesktop"
-
+      - name: Keep deleted chats
+        run: python "$env:TBUILD\tdesktop\keep_deleted_chats.py"
       - name: Configure
         env:
           API_ID: ${{ secrets.TDESKTOP_API_ID }}
