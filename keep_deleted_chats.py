@@ -63,15 +63,23 @@ patch(CPP, '#include "main/main_session.h"\n',
 patch(CPP, "constexpr auto kMaxInjectedPerSlice = 200;",
       "constexpr auto kMaxInjectedPerSlice = 1000000;")
 
+# удалённый чат открывается порциями по 50 (новые первыми), остальное при прокрутке
+patch(CPP, "\t\tID(minId.bare) - 1,\n",
+      "\t\tminId ? (ID(minId.bare) - 1) : ID(0),\n")
+patch(CPP, "\t\tkMaxInjectedPerSlice);\n",
+      "\t\t(slice.isEmpty() && peer->asUser() && peer->asUser()->accessHash())\n"
+      "\t\t\t? 50\n"
+      "\t\t\t: kMaxInjectedPerSlice);\n")
+
 BLOCK = r'''
 namespace AyuMessages {
 namespace {
 
 constexpr auto kPreloadPage = 100; // server maximum per request
 constexpr auto kPreloadMessages = 100; // server maximum per request
-constexpr auto kPreloadDelay = crl::time(1500);
+constexpr auto kPreloadDelay = crl::time(6000);
 constexpr auto kPageDelay = crl::time(1500);
-constexpr auto kRestoreDelay = crl::time(200);
+constexpr auto kRestoreDelay = crl::time(500);
 constexpr auto kReconcileBatch = 100;
 constexpr auto kReconcileDelay = crl::time(700);
 constexpr auto kRetryDelay = crl::time(30000);
@@ -203,19 +211,12 @@ void PreloadHistory(
 					minId = id;
 				}
 				const auto rows = AyuDatabase::getCachedMessage(userId, id.bare);
-				if (!rows.empty()) {
-					if (rows.front().entityCreateDate < since) {
-						reached = true;
-					}
-					if (rows.front().documentType == 0
-						|| rows.front().mediaPath != "/") {
-						continue;
-					}
-				}
-				if (const auto item = session->data().message(peerId, id)) {
-					CacheMessage(item);
+				if (!rows.empty() && rows.front().entityCreateDate < since) {
+					reached = true;
 				}
 			}
+			// one message at a time, so the window stays responsive
+			CacheViewed(session->data().history(peerId), data.vmessages().v);
 			if (known
 				&& !reached
 				&& data.vmessages().v.size() == kPreloadMessages) {
@@ -402,6 +403,14 @@ void CacheMessage(not_null<HistoryItem*> item) {
 			crl::time(30000),
 			crl::time(180000) }) {
 		base::call_delayed(delay, session, [=] {
+			const auto rows = AyuDatabase::getCachedMessage(
+				AccountId(session),
+				fullId.msg.bare);
+			if (rows.empty()
+				|| !rows.front().documentType
+				|| rows.front().mediaPath != "/") {
+				return; // nothing left to save
+			}
 			if (const auto later = session->data().message(fullId)) {
 				cacheIncomingMessage(later);
 			}
@@ -422,7 +431,7 @@ void CacheViewed(
 	auto delay = crl::time(500);
 	for (const auto &message : slice) {
 		const auto id = IdFromMessage(message);
-		delay += crl::time(30);
+		delay += crl::time(50);
 		base::call_delayed(delay, session, [=] {
 			const auto item = session->data().message(peerId, id);
 			if (!item || item->isDeleted()) {
@@ -482,15 +491,26 @@ void PreloadRecentMessages(not_null<Main::Session*> session) {
 	const auto ids = std::make_shared<std::vector<int>>(
 		AyuDatabase::getCachedMessageIds(AccountId(session)));
 	std::sort(ids->begin(), ids->end(), std::greater<int>()); // newest first
-	Reconcile(session, ids, 0);
-	PreloadDialogs(
-		session,
-		std::make_shared<crl::time>(0),
-		since,
-		0,
-		TimeId(0),
-		MsgId(0),
-		PeerId(0));
+	if (ids->size() > size_t(500)) {
+		ids->resize(500); // only the newest saved messages
+	}
+	base::call_delayed(crl::time(30000), session.get(), [=] {
+		Reconcile(session, ids, 0);
+	});
+	// loading every chat is heavy: only on request
+	if (!QFile::exists(u"./tdata/ayu_preload_on.txt"_q)) {
+		return;
+	}
+	base::call_delayed(crl::time(60000), session.get(), [=] {
+		PreloadDialogs(
+			session,
+			std::make_shared<crl::time>(0),
+			since,
+			0,
+			TimeId(0),
+			MsgId(0),
+			PeerId(0));
+	});
 }
 
 } // namespace AyuMessages
