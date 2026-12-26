@@ -24,15 +24,19 @@ ROOT = Path(__file__).resolve().parent
 SOURCES = "Telegram/SourceFiles/"
 BOM = b"\xef\xbb\xbf"
 
-# Эти файлы менял прежний вариант патча. Теперь они остаются исходными, но в
+# Эти файлы меняли прежние варианты патча. Теперь они остаются исходными, но в
 # кэше сборки лежат результаты, собранные из изменённых. Без новой отметки
-# времени они не пересоберутся, и программа не слинкуется.
+# времени они не пересоберутся: программа не слинкуется или будет собрана с
+# чужими правками.
 REBUILD = [
     "ayu/data/ayu_database.cpp",
     "ayu/data/ayu_database.h",
+    "ayu/data/deleted_media.cpp",
+    "ayu/data/deleted_media.h",
     "ayu/data/messages_storage.h",
     "ayu/ui/context_menu/context_menu.cpp",
     "ayu/utils/telegram_helpers.cpp",
+    "history/history_widget.cpp",
 ]
 
 
@@ -88,7 +92,8 @@ def apply():
             errors.append(f"{name}: не найдено место для правки ({title})")
 
     # Сначала проверяется всё, и только потом что-то записывается.
-    if any(file and "RestoreKeptChats" in file.original for file in files.values()):
+    if any(file and mark in file.original for file in files.values()
+           for mark in ("RestoreKeptChats", "chat_keeper")):
         fail(["исходники уже изменены прежним вариантом патча. "
               "Верните их: git checkout -- Telegram"])
     if errors:
@@ -496,6 +501,7 @@ r'''	histories.sendRequest(history, requestType, [=](Fn<void()> finish) {
 			AyuKept::MergeDeleted(
 				history,
 				messageId,
+				slice,
 				Api::ParseHistoryResult(peer, messageId, slice, result),
 				apply);
 		}).fail([=](const MTP::Error &error) {
@@ -634,6 +640,38 @@ r'''void clearDeletedMessages(not_null<PeerData*> peer, ID topicId) {
 	}
 '''),
 
+(SOURCES + "history/history_widget.cpp",
+ "подключение нового кода",
+r'''#include "ayu/ayu_settings.h"
+#include "ayu/features/filters/filters_cache_controller.h"
+''',
+r'''#include "ayu/ayu_settings.h"
+#include "ayu/data/kept_chats.h"
+#include "ayu/features/filters/filters_cache_controller.h"
+'''),
+
+(SOURCES + "history/history_widget.cpp",
+ "чат, которого уже нет на сервере",
+r'''void HistoryWidget::messagesFailed(const MTP::Error &error, int requestId) {
+''',
+r'''void HistoryWidget::messagesFailed(const MTP::Error &error, int requestId) {
+	if (error.code() == 400
+		&& _history
+		&& _history->peer->isUser()
+		&& AyuKept::HasDeleted(_history)) {
+		// There is no such chat on the server, show what was saved.
+		messagesReceived(
+			_history->peer,
+			MTP_messages_messages(
+				MTP_vector<MTPMessage>(),
+				MTP_vector<MTPForumTopic>(),
+				MTP_vector<MTPChat>(),
+				MTP_vector<MTPUser>()),
+			requestId);
+		return;
+	}
+'''),
+
 ]
 
 
@@ -717,6 +755,7 @@ struct Unread {
 void MergeDeleted(
 	not_null<History*> history,
 	MsgId aroundId,
+	Data::LoadDirection direction,
 	Api::SearchResult &&result,
 	Fn<void(Api::SearchResult&&)> done);
 
@@ -758,6 +797,7 @@ void DeletedCleared(not_null<PeerData*> peer); // Call it before clearing.
 // Copyright @Radolyn, 2026
 #include "ayu/data/kept_chats.h"
 
+#include "apiwrap.h"
 #include "ayu/ayu_settings.h"
 #include "ayu/data/deleted_injector.h"
 #include "ayu/data/deleted_media.h"
@@ -799,6 +839,7 @@ void DeletedCleared(not_null<PeerData*> peer); // Call it before clearing.
 #include <atomic>
 #include <deque>
 #include <map>
+#include <unordered_set>
 
 namespace AyuKept {
 namespace {
@@ -819,6 +860,7 @@ constexpr auto kReconcileAllDelay = crl::time(20000);
 constexpr auto kVerifyDelay = crl::time(2500);
 constexpr auto kVerifyPause = crl::time(1000);
 constexpr auto kVerifyLimit = 100;
+constexpr auto kUnknownDelay = crl::time(3000);
 
 constexpr auto kExportDelay = crl::time(500);
 constexpr auto kExportLimit = 50;
@@ -1052,6 +1094,7 @@ public:
 	void merge(
 		not_null<History*> history,
 		MsgId aroundId,
+		Data::LoadDirection direction,
 		bool replied,
 		Api::SearchResult &&result,
 		Fn<void(Api::SearchResult&&)> done);
@@ -1107,6 +1150,7 @@ private:
 	void sendVerify();
 	void requestVerify(const std::vector<int64> &batch);
 	void finishVerify();
+	void checkUnknown();
 	void applyVerified(
 		const std::vector<int64> &batch,
 		int64 sureTill,
@@ -1114,6 +1158,9 @@ private:
 	void chatIsGone(int64 dialog, int64 sureTill);
 	void chatIsAlive(int64 dialog, int64 top, int64 sureTill);
 
+	void checkReturned(
+		not_null<History*> history,
+		const std::vector<int64> &ids);
 	void applyPeer(const Peer &peer);
 	void applyPeers(const std::vector<Peer> &peers);
 	HistoryItem *add(not_null<History*> history, const Found &found);
@@ -1153,6 +1200,7 @@ private:
 	std::map<int64, int64> _received; // Top messages on the server.
 	base::flat_set<int64> _receivedToProcess;
 	std::map<int64, int64> _cleared; // See IsHistoryClear().
+	std::unordered_set<int64> _deletedNow; // Reported by the server.
 	bool _receivedScheduled = false;
 
 	std::map<int64, base::flat_set<int64>> _newUnread;
@@ -1166,6 +1214,7 @@ private:
 
 	std::deque<std::vector<int64>> _verifyBatches;
 	base::flat_set<int64> _toVerify;
+	base::flat_set<int64> _unknown; // The server can't be asked about them.
 	bool _verifying = false;
 	bool _reconciledFirst = false;
 	bool _reconciledAll = false;
@@ -1180,6 +1229,7 @@ private:
 	base::Timer _restoreTimer;
 	base::Timer _reconcileTimer;
 	base::Timer _verifyTimer;
+	base::Timer _unknownTimer;
 	base::Timer _saveReadTimer;
 	base::Timer _exportTimer;
 	base::Timer _preloadTimer;
@@ -1231,6 +1281,7 @@ Keeper::Keeper(not_null<Main::Session*> session)
 	const auto list = base::take(_toVerify);
 	verify({ begin(list), end(list) });
 })
+, _unknownTimer([=] { checkUnknown(); })
 , _saveReadTimer([=] { saveReadTill(); })
 , _exportTimer([=] { exportDeleted(); })
 , _preloadTimer([=] { preloadNext(); })
@@ -1241,7 +1292,14 @@ Keeper::Keeper(not_null<Main::Session*> session)
 	async([](Database &database, const Account &account) {
 		database.prepare(account);
 		if (!database.legacyImported(account)) {
-			database.importLegacy(account, ReadLegacyPeers(account.userId));
+			auto peers = std::vector<Peer>();
+			for (const auto &peer : database.legacyPeers(account)) {
+				peers.push_back(PackPeer(peer));
+			}
+			for (const auto &peer : ReadLegacyPeers(account.userId)) {
+				peers.push_back(PackPeer(peer));
+			}
+			database.importLegacy(account, peers);
 		}
 	});
 	load();
@@ -1356,7 +1414,7 @@ void Keeper::trackChanges() {
 	_session->changes().peerUpdates(
 		Flag::Name | Flag::Username | Flag::Photo | Flag::IsContact
 	) | rpl::on_next([=](const Data::PeerUpdate &update) {
-		if (_savedPeers.contains(update.peer)) {
+		if (_savedPeers.contains(update.peer) && update.peer->isLoaded()) {
 			_peersToSave.emplace(update.peer);
 			scheduleFlush();
 		}
@@ -1390,6 +1448,14 @@ void Keeper::loaded(
 	for (auto &entry : last) {
 		if (refreshed.contains(entry.dialog)) {
 			continue; // We already have something newer.
+		}
+		auto &dialog = _dialogs[entry.dialog];
+		if (!dialog.id) {
+			// AyuGram has saved this one without us, for example while
+			// another version was used. It isn't known what was read.
+			dialog.id = entry.dialog;
+			dialog.last = std::max(dialog.last, entry.id);
+			dialog.readTill = std::max(dialog.readTill, entry.id);
 		}
 		auto &existing = _lastDeleted[entry.dialog];
 		if (existing.id < entry.id) {
@@ -1426,6 +1492,8 @@ void Keeper::received(const MTPMessage &message) {
 	if (IsHistoryClear(message)) {
 		_cleared[dialog] = int64(id.bare);
 		return; // Don't replace the message that was there before.
+	} else if (_deletedNow.contains(int64(id.bare))) {
+		return; // It was requested before the deletion.
 	}
 
 	auto &entry = _dialogs[dialog];
@@ -1717,8 +1785,12 @@ void Keeper::restoreOne(int64 dialog) {
 		return; // It could be changed while we were loading everything.
 	}
 	const auto owner = &_session->data();
-	const auto user = owner->userLoaded(UserId(BareId(dialog)));
-	if (!user || !Tracked(user)) {
+	const auto user = owner->user(UserId(BareId(dialog)));
+	if (!user->isMinimalLoaded()) {
+		// Its real name will be saved as soon as the server sends it.
+		_savedPeers.emplace(UnnamedUser(_session, peerToUser(user->id)));
+	}
+	if (!Tracked(user)) {
 		return;
 	}
 	const auto history = owner->history(user);
@@ -1942,6 +2014,7 @@ bool Keeper::hasDeleted(not_null<History*> history) const {
 void Keeper::merge(
 		not_null<History*> history,
 		MsgId aroundId,
+		Data::LoadDirection direction,
 		bool replied,
 		Api::SearchResult &&result,
 		Fn<void(Api::SearchResult&&)> done) {
@@ -1959,6 +2032,11 @@ void Keeper::merge(
 	const auto till = int64(result.noSkipRange.till.bare);
 	const auto anchor = int64(aroundId.bare);
 	const auto present = SortedIds(result.messageIds);
+	auto known = present;
+	if (direction != Data::LoadDirection::Around) {
+		// Only the messages before or after this one were requested.
+		known.insert(ranges::lower_bound(known, anchor), anchor);
+	}
 	const auto weak = base::make_weak(this);
 	async([
 		=,
@@ -1966,7 +2044,7 @@ void Keeper::merge(
 		done = std::move(done)
 	](Database &database, const Account &account) mutable {
 		const auto marked = check
-			? database.markDeletedAbsent(account, dialog, from, till, present)
+			? database.markDeletedAbsent(account, dialog, from, till, known)
 			: 0;
 		const auto all = database.deletedIds(
 			account,
@@ -1980,10 +2058,13 @@ void Keeper::merge(
 			till,
 			anchor,
 			kMergeLimit);
-		const auto returned = ranges::count_if(all, [&](int64 id) {
-			return ranges::binary_search(present, id);
-		});
-		const auto total = int(all.size()) - int(returned);
+		auto returned = std::vector<int64>();
+		for (const auto id : all) {
+			if (ranges::binary_search(present, id)) {
+				returned.push_back(id);
+			}
+		}
+		const auto total = int(all.size() - returned.size());
 		auto found = std::make_shared<FoundList>(
 			LoadMessages(database, account, dialog, window.ids));
 		crl::on_main(weak, [
@@ -1995,6 +2076,9 @@ void Keeper::merge(
 			if (marked > 0) {
 				refresh({ dialog });
 				scheduleExport();
+			}
+			if (check) {
+				checkReturned(history, returned);
 			}
 			applyPeers(found->peers);
 			const auto added = std::make_shared<std::vector<MsgId>>();
@@ -2051,6 +2135,7 @@ std::vector<MsgId> Keeper::deletedBetween(
 	const auto max = int64((till ? till : ServerMaxMsgId).bare);
 	const auto anchor = (from && !till) ? min : max;
 	auto marked = 0;
+	auto returned = std::vector<int64>();
 	auto found = FoundList();
 	Global().queue.sync([&] {
 		auto &database = OpenedDatabase();
@@ -2062,8 +2147,14 @@ std::vector<MsgId> Keeper::deletedBetween(
 				max,
 				known);
 		}
+		const auto all = database.deletedIds(_account, dialog, min, max);
+		for (const auto id : all) {
+			if (ranges::binary_search(known, id)) {
+				returned.push_back(id);
+			}
+		}
 		const auto window = ChooseWindow(
-			database.deletedIds(_account, dialog, min, max),
+			all,
 			known,
 			min,
 			max,
@@ -2075,6 +2166,12 @@ std::vector<MsgId> Keeper::deletedBetween(
 		refresh({ dialog });
 		scheduleExport();
 	}
+	if (check && !returned.empty()) {
+		// The messages from this slice are created right after this.
+		crl::on_main(this, [=] {
+			checkReturned(history, returned);
+		});
+	}
 	applyPeers(found.peers);
 	auto result = std::vector<MsgId>();
 	result.reserve(found.list.size());
@@ -2085,6 +2182,33 @@ std::vector<MsgId> Keeper::deletedBetween(
 		}
 	}
 	return result;
+}
+
+void Keeper::checkReturned(
+		not_null<History*> history,
+		const std::vector<int64> &ids) {
+	// The server doesn't return deleted messages, so if there is no other
+	// reason then these ones were marked as deleted by a mistake.
+	const auto peer = history->peer;
+	auto list = std::vector<int64>();
+	for (const auto id : ids) {
+		const auto item = history->owner().message(peer->id, MsgId(id));
+		if (item
+			&& !item->isDeleted()
+			&& !item->isService()
+			&& !_deletedNow.contains(id)) {
+			list.push_back(id);
+		}
+	}
+	if (list.empty()) {
+		return;
+	}
+	flush();
+	const auto dialog = DialogId(peer);
+	async([=](Database &database, const Account &account) {
+		database.markAlive(account, dialog, list);
+	});
+	refresh({ dialog });
 }
 
 void Keeper::applyPeer(const Peer &peer) {
@@ -2196,6 +2320,7 @@ void Keeper::deleted(const QVector<MTPint> &ids) {
 	auto exported = std::vector<int64>();
 	auto unknown = std::vector<int64>();
 	for (const auto &id : ids) {
+		_deletedNow.emplace(id.v);
 		const auto item = owner->nonChannelMessage(id.v);
 		if (!item) {
 			unknown.push_back(id.v);
@@ -2313,10 +2438,18 @@ void Keeper::requestVerify(const std::vector<int64> &batch) {
 	for (const auto dialog : batch) {
 		const auto user = _session->data().userLoaded(
 			UserId(BareId(dialog)));
-		if (user && Tracked(user)) {
+		if (!user) {
+			const auto i = _dialogs.find(dialog);
+			if (i == end(_dialogs) || !i->second.kept) {
+				_unknown.emplace(dialog);
+			}
+		} else if (Tracked(user)) {
 			known.push_back(dialog);
 			peers.push_back(MTP_inputDialogPeer(user->input()));
 		}
+	}
+	if (!_unknownTimer.isActive()) {
+		checkUnknown();
 	}
 	if (known.empty()) {
 		finishVerify();
@@ -2344,6 +2477,34 @@ void Keeper::finishVerify() {
 		_verifying = false;
 		sendVerify();
 	});
+}
+
+void Keeper::checkUnknown() {
+	// There is no access hash for these chats, so the server can't be asked
+	// about them. But if all the existing chats are loaded and they aren't
+	// among them then they were deleted.
+	if (_unknown.empty() || !Enabled()) {
+		return;
+	}
+	const auto owner = &_session->data();
+	const auto archive = owner->folderLoaded(Data::Folder::kId);
+	if (!owner->chatsListLoaded()) {
+		_unknownTimer.callOnce(kUnknownDelay);
+		return;
+	} else if (archive && !owner->chatsListLoaded(archive)) {
+		_session->api().requestDialogs(archive);
+		_unknownTimer.callOnce(kUnknownDelay);
+		return;
+	}
+	const auto taken = base::take(_unknown);
+	const auto list = std::vector<int64>(begin(taken), end(taken));
+	perform(int(list.size()), [=](int index) {
+		const auto dialog = list[index];
+		if (!_received.contains(dialog)) {
+			_received[dialog] = 0;
+			chatIsGone(dialog, 0);
+		}
+	}, nullptr);
 }
 
 void Keeper::applyVerified(
@@ -2582,6 +2743,7 @@ void Keeper::historyRemoved(not_null<PeerData*> peer) {
 	_lastDeleted.erase(dialog);
 	_received.erase(dialog);
 	_toVerify.remove(dialog);
+	_unknown.remove(dialog);
 	const auto i = _dialogs.find(dialog);
 	if (i != end(_dialogs)) {
 		i->second.kept = false;
@@ -2960,12 +3122,14 @@ bool HasDeleted(not_null<History*> history) {
 void MergeDeleted(
 		not_null<History*> history,
 		MsgId aroundId,
+		Data::LoadDirection direction,
 		Api::SearchResult &&result,
 		Fn<void(Api::SearchResult&&)> done) {
 	if (const auto keeper = Lookup(history)) {
 		keeper->merge(
 			history,
 			aroundId,
+			direction,
 			true,
 			std::move(result),
 			std::move(done));
@@ -2990,6 +3154,7 @@ void MergeDeletedOnFail(
 		keeper->merge(
 			history,
 			aroundId,
+			direction,
 			false,
 			std::move(result),
 			std::move(done));
@@ -3079,10 +3244,16 @@ void CollectPeers(const MTPMessage &message, base::flat_set<PeerId> &to);
 // Users and channels, only for the main thread.
 [[nodiscard]] int64 PackPeerId(PeerId id);
 [[nodiscard]] Peer PackPeer(not_null<PeerData*> peer);
+[[nodiscard]] Peer PackPeer(const LegacyPeer &peer);
 PeerData *UnpackPeer(not_null<Main::Session*> session, const Peer &peer);
 
-// The list of chats that was saved by the previous version of this patch.
-[[nodiscard]] std::vector<Peer> ReadLegacyPeers(int64 userId);
+// For a chat that was saved without the name of the other side.
+[[nodiscard]] not_null<UserData*> UnnamedUser(
+	not_null<Main::Session*> session,
+	UserId id);
+
+// The list of chats that was saved by the first version of this patch.
+[[nodiscard]] std::vector<LegacyPeer> ReadLegacyPeers(int64 userId);
 
 } // namespace AyuKept
 ''',
@@ -3475,6 +3646,19 @@ Peer PackPeer(not_null<PeerData*> peer) {
 	return result;
 }
 
+Peer PackPeer(const LegacyPeer &peer) {
+	auto result = Peer{ .id = peer.id };
+	auto stream = QDataStream(&result.data, QIODevice::WriteOnly);
+	stream.setVersion(QDataStream::Qt_5_1);
+	stream
+		<< kPeerLegacy
+		<< quint64(peer.accessHash)
+		<< peer.first
+		<< peer.last
+		<< peer.username;
+	return result;
+}
+
 PeerData *UnpackPeer(not_null<Main::Session*> session, const Peer &peer) {
 	const auto peerId = PeerId(uint64(peer.id));
 	if (const auto loaded = session->data().peerLoaded(peerId)) {
@@ -3500,16 +3684,34 @@ PeerData *UnpackPeer(not_null<Main::Session*> session, const Peer &peer) {
 		if (stream.status() != QDataStream::Ok) {
 			return nullptr;
 		}
-		const auto user = session->data().user(peerToUser(peerId));
-		user->setLoadedStatus(PeerData::LoadedStatus::Normal);
-		user->setName(first, last, QString(), username);
-		user->setAccessHash(accessHash);
+		const auto user = UnnamedUser(session, peerToUser(peerId));
+		if (!first.isEmpty() || !last.isEmpty()) {
+			user->setName(first, last, QString(), username);
+		}
+		if (accessHash) {
+			user->setLoadedStatus(PeerData::LoadedStatus::Normal);
+			user->setAccessHash(accessHash);
+		}
 		return user;
 	}
 	return nullptr;
 }
 
-std::vector<Peer> ReadLegacyPeers(int64 userId) {
+not_null<UserData*> UnnamedUser(not_null<Main::Session*> session, UserId id) {
+	const auto user = session->data().user(id);
+	if (!user->isMinimalLoaded()) {
+		// It will be replaced as soon as the server sends the real one.
+		user->setName(
+			u"ID %1"_q.arg(id.bare),
+			QString(),
+			QString(),
+			QString());
+		user->setLoadedStatus(PeerData::LoadedStatus::Minimal);
+	}
+	return user;
+}
+
+std::vector<LegacyPeer> ReadLegacyPeers(int64 userId) {
 	auto file = QFile(u"./tdata/ayu_kept_chats.json"_q);
 	if (!file.open(QIODevice::ReadOnly)) {
 		return {};
@@ -3518,25 +3720,23 @@ std::vector<Peer> ReadLegacyPeers(int64 userId) {
 		file.readAll()
 	).object().value(QString::number(userId)).toObject();
 
-	auto result = std::vector<Peer>();
+	auto result = std::vector<LegacyPeer>();
 	result.reserve(list.size());
 	for (auto i = list.begin(); i != list.end(); ++i) {
-		const auto id = i.key().toLongLong();
 		const auto fields = i.value().toObject();
-		const auto accessHash = fields.value(u"hash"_q).toString();
-		if (id <= 0 || accessHash.isEmpty()) {
-			continue;
+		auto peer = LegacyPeer{
+			.id = i.key().toLongLong(),
+			.accessHash = fields.value(u"hash"_q).toString().toULongLong(),
+			.first = fields.value(u"first"_q).toString(),
+			.last = fields.value(u"last"_q).toString(),
+			.username = fields.value(u"username"_q).toString(),
+		};
+		if (peer.id > 0
+			&& (peer.accessHash
+				|| !peer.first.isEmpty()
+				|| !peer.last.isEmpty())) {
+			result.push_back(std::move(peer));
 		}
-		auto peer = Peer{ .id = id };
-		auto stream = QDataStream(&peer.data, QIODevice::WriteOnly);
-		stream.setVersion(QDataStream::Qt_5_1);
-		stream
-			<< kPeerLegacy
-			<< quint64(accessHash.toULongLong())
-			<< fields.value(u"first"_q).toString()
-			<< fields.value(u"last"_q).toString()
-			<< fields.value(u"username"_q).toString();
-		result.push_back(std::move(peer));
 	}
 	return result;
 }
@@ -3599,6 +3799,15 @@ struct Message {
 struct Peer {
 	int64 id = 0;
 	QByteArray data;
+};
+
+// The previous versions of this patch knew only this about each chat.
+struct LegacyPeer {
+	int64 id = 0;
+	uint64 accessHash = 0;
+	QString first;
+	QString last;
+	QString username;
 };
 
 struct Dialog {
@@ -3727,6 +3936,12 @@ public:
 		int64 till,
 		const std::vector<int64> &present);
 
+	// The server has returned them, so they were marked by a mistake.
+	void markAlive(
+		const Account &account,
+		int64 dialog,
+		const std::vector<int64> &ids);
+
 	// Private dialogs are positive here, just like in AyuGram.
 	[[nodiscard]] std::vector<int64> deletedIds(
 		const Account &account,
@@ -3770,8 +3985,9 @@ public:
 	[[nodiscard]] int64 countAlive(const Account &account);
 	int removeOldest(const Account &account, int limit, Fn<bool()> stop);
 
-	// Chats saved by the previous version of this patch.
+	// Chats saved by the previous versions of this patch.
 	[[nodiscard]] bool legacyImported(const Account &account);
+	[[nodiscard]] std::vector<LegacyPeer> legacyPeers(const Account &account);
 	void importLegacy(const Account &account, const std::vector<Peer> &peers);
 
 private:
@@ -3787,17 +4003,36 @@ private:
 		int64 hash);
 	void markUnchangedAsSeen(const Account &account, int64 dialog);
 	void addDialog(const Account &account, int64 dialog);
+	[[nodiscard]] bool isAlive(
+		const Account &account,
+		int64 dialog,
+		int64 id);
+
+	// There were two of them, each one has used its own place for messages.
+	[[nodiscard]] int64 legacyPeersCount(const Account &account);
 	[[nodiscard]] bool hasLegacy(const Account &account);
+	[[nodiscard]] bool hasCached(const Account &account);
 	void exportLegacy(
 		const Account &account,
 		int64 dialog,
 		const std::vector<int64> &ids);
+	void exportCached(
+		const Account &account,
+		int64 dialog,
+		const std::vector<int64> &ids);
+	int exportAbsent(
+		const Account &account,
+		int64 dialog,
+		int64 from,
+		int64 till,
+		const std::vector<int64> &present);
 
 	QString _path;
 	QString _ayuPath;
 	Connection _own;
 	Connection _ayu;
 	std::map<int64, bool> _legacy;
+	std::map<int64, bool> _cached;
 	std::map<int64, int64> _runs;
 
 	// Received after this launch, but weren't written once again.
@@ -3820,6 +4055,7 @@ private:
 #include "ayu/libs/sqlite/sqlite3.h"
 #include "base/crc32hash.h"
 #include "base/random.h"
+#include "base/unixtime.h"
 #include "logs.h"
 
 #include <QtCore/QDateTime>
@@ -3835,12 +4071,14 @@ namespace {
 
 constexpr auto kBusyTimeout = 3000;
 constexpr auto kLegacyBatch = 100;
+constexpr auto kMaxId = int64(0x7FFFFFFF);
 constexpr auto kHeaderSize = int(2 * sizeof(int32));
 constexpr auto kSaltSize = int(::Storage::kSaltSize);
 constexpr auto kBlockSize = int(::Storage::CtrState::kBlockSize);
 
-// The previous version of this patch saved messages that weren't deleted
-// to the table of AyuGram, with this bit added to the account id.
+// The first version of this patch saved messages that weren't deleted to
+// the table of AyuGram, with this bit added to the account id. The second
+// one moved them to its own tables: AyuMessageCache and AyuKeptPeer.
 constexpr auto kLegacyFlag = int64(1) << 62;
 
 // All indexes have the state, so the messages are not read while searching.
@@ -4313,6 +4551,14 @@ void Database::addDialog(const Account &account, int64 dialog) {
 		<< dialog).next();
 }
 
+bool Database::isAlive(const Account &account, int64 dialog, int64 id) {
+	auto query = _own.query(
+		"SELECT 1 FROM message INDEXED BY message_by_id "
+		"WHERE account = ? AND id = ? AND state = 0 AND dialog = ?");
+	query << account.id << id << dialog;
+	return query.next();
+}
+
 bool Database::savedAsLast(
 		const Account &account,
 		const Message &message,
@@ -4500,7 +4746,7 @@ std::vector<int64> Database::markDeleted(
 		const std::vector<int64> &ids,
 		State state) {
 	auto changed = std::set<int64>();
-	auto unknown = std::vector<int64>();
+	auto legacy = std::vector<int64>();
 	{
 		const auto transaction = Transaction(_own);
 		for (const auto id : ids) {
@@ -4513,7 +4759,7 @@ std::vector<int64> Database::markDeleted(
 					"WHERE account = ? AND id = ?");
 				query << account.id << id;
 				if (!query.next()) {
-					unknown.push_back(id);
+					legacy.push_back(id);
 					continue;
 				}
 				dialog = query.integer(0);
@@ -4521,6 +4767,8 @@ std::vector<int64> Database::markDeleted(
 			}
 			if (was >= int64(state)) {
 				continue;
+			} else if (state == State::Deleted) {
+				legacy.push_back(id); // There could be a saved file.
 			}
 			(_own.query(
 				"UPDATE message SET state = ? "
@@ -4534,7 +4782,7 @@ std::vector<int64> Database::markDeleted(
 			}
 		}
 	}
-	if (!unknown.empty() && hasLegacy(account)) {
+	if (!legacy.empty() && hasLegacy(account)) {
 		// Without this index each search would read the whole table.
 		const auto indexed = [&] {
 			auto query = _ayu.query(
@@ -4543,7 +4791,7 @@ std::vector<int64> Database::markDeleted(
 			return query.next();
 		}();
 		auto dialogs = std::map<int64, std::vector<int64>>();
-		for (const auto id : unknown) {
+		for (const auto id : legacy) {
 			if (!indexed) {
 				break;
 			}
@@ -4558,6 +4806,22 @@ std::vector<int64> Database::markDeleted(
 		}
 		for (const auto &[dialog, list] : dialogs) {
 			exportLegacy(account, dialog, list);
+			changed.emplace(dialog);
+		}
+	}
+	if (!legacy.empty() && hasCached(account)) {
+		auto dialogs = std::map<int64, std::vector<int64>>();
+		for (const auto id : legacy) {
+			auto query = _ayu.query(
+				"SELECT dialogId FROM AyuMessageCache "
+				"WHERE userId = ? AND messageId = ?");
+			query << account.userId << id;
+			if (query.next()) {
+				dialogs[query.integer(0)].push_back(id);
+			}
+		}
+		for (const auto &[dialog, list] : dialogs) {
+			exportCached(account, dialog, list);
 			changed.emplace(dialog);
 		}
 	}
@@ -4578,23 +4842,8 @@ int Database::markDeletedAfter(
 		<< id
 		<< run(account)
 		<< sureTill).next();
-	auto result = _own.changes();
-	if (hasLegacy(account)) {
-		auto ids = std::vector<int64>();
-		{
-			auto query = _ayu.query(
-				"SELECT messageId FROM DeletedMessage "
-				"WHERE userId = ? AND dialogId = ? AND topicId = 0 "
-				"AND messageId > ?");
-			query << LegacyId(account) << dialog << id;
-			while (query.next()) {
-				ids.push_back(query.integer(0));
-			}
-		}
-		exportLegacy(account, dialog, ids);
-		result += int(ids.size());
-	}
-	return result;
+	const auto changed = _own.changes();
+	return changed + exportAbsent(account, dialog, id + 1, kMaxId, {});
 }
 
 int Database::markDeletedAbsent(
@@ -4628,26 +4877,41 @@ int Database::markDeletedAbsent(
 				<< id).next();
 		}
 	}
-	auto result = int(absent.size());
-	if (hasLegacy(account)) {
-		auto ids = std::vector<int64>();
-		{
-			auto query = _ayu.query(
-				"SELECT messageId FROM DeletedMessage "
-				"WHERE userId = ? AND dialogId = ? AND topicId = 0 "
-				"AND messageId >= ? AND messageId <= ?");
-			query << LegacyId(account) << dialog << from << till;
-			while (query.next()) {
-				const auto id = query.integer(0);
-				if (!Contains(present, id)) {
-					ids.push_back(id);
-				}
-			}
+	return int(absent.size())
+		+ exportAbsent(account, dialog, from, till, present);
+}
+
+void Database::markAlive(
+		const Account &account,
+		int64 dialog,
+		const std::vector<int64> &ids) {
+	{
+		const auto transaction = Transaction(_own);
+		for (const auto id : ids) {
+			(_own.query(
+				"UPDATE message SET state = 0 "
+				"WHERE account = ? AND dialog = ? AND id = ? AND state > 0")
+				<< account.id
+				<< dialog
+				<< id).next();
 		}
-		exportLegacy(account, dialog, ids);
-		result += int(ids.size());
 	}
-	return result;
+	// Don't remove them, there could be a saved file.
+	auto moved = 0;
+	const auto transaction = Transaction(_ayu);
+	for (const auto id : ids) {
+		(_ayu.query(
+			"UPDATE DeletedMessage SET userId = ? WHERE userId = ? "
+			"AND dialogId = ? AND topicId = 0 AND messageId = ?")
+			<< LegacyId(account)
+			<< account.userId
+			<< dialog
+			<< id).next();
+		moved += _ayu.changes();
+	}
+	if (moved > 0) {
+		_legacy[account.userId] = true;
+	}
 }
 
 std::vector<int64> Database::deletedIds(
@@ -4923,6 +5187,17 @@ void Database::forgetMessages(
 				<< id).next();
 		}
 	}
+	if (hasCached(account)) {
+		const auto transaction = Transaction(_ayu);
+		for (const auto id : ids) {
+			(_ayu.query(
+				"DELETE FROM AyuMessageCache WHERE userId = ? "
+				"AND messageId = ? AND dialogId = ?")
+				<< account.userId
+				<< id
+				<< dialog).next();
+		}
+	}
 }
 
 void Database::forgetDates(
@@ -4943,6 +5218,15 @@ void Database::forgetDates(
 			"DELETE FROM DeletedMessage WHERE userId = ? "
 			"AND dialogId = ? AND date > ? AND date < ?")
 			<< LegacyId(account)
+			<< dialog
+			<< minDate
+			<< maxDate).next();
+	}
+	if (hasCached(account)) {
+		(_ayu.query(
+			"DELETE FROM AyuMessageCache WHERE userId = ? "
+			"AND dialogId = ? AND date > ? AND date < ?")
+			<< account.userId
 			<< dialog
 			<< minDate
 			<< maxDate).next();
@@ -5008,6 +5292,12 @@ void Database::forgetDialog(const Account &account, int64 dialog) {
 			<< dialog
 			<< till).next();
 	}
+	if (hasCached(account)) {
+		(_ayu.query(
+			"DELETE FROM AyuMessageCache WHERE userId = ? AND dialogId = ?")
+			<< account.userId
+			<< dialog).next();
+	}
 }
 
 int64 Database::countAlive(const Account &account) {
@@ -5068,26 +5358,74 @@ int Database::removeOldest(
 	return result;
 }
 
+int64 Database::legacyPeersCount(const Account &account) {
+	{
+		auto query = _ayu.query(
+			"SELECT 1 FROM sqlite_master WHERE type = 'table' "
+			"AND name = 'AyuKeptPeer'");
+		if (!query.next()) {
+			return 0;
+		}
+	}
+	auto query = _ayu.query(
+		"SELECT COUNT(*) FROM AyuKeptPeer WHERE userId = ?");
+	query << account.userId;
+	return query.next() ? query.integer(0) : 0;
+}
+
 bool Database::legacyImported(const Account &account) {
 	auto query = _own.query(
-		"SELECT 1 FROM meta WHERE account = ? AND name = 'legacy'");
+		"SELECT value FROM meta WHERE account = ? AND name = 'legacy'");
 	query << account.id;
-	return query.next();
+
+	// The number changes if the other version was used after this one.
+	return query.next()
+		&& (query.integer(0) == legacyPeersCount(account));
+}
+
+std::vector<LegacyPeer> Database::legacyPeers(const Account &account) {
+	auto result = std::vector<LegacyPeer>();
+	if (!legacyPeersCount(account)) {
+		return result;
+	}
+	auto query = _ayu.query(
+		"SELECT dialogId, accessHash, firstName, lastName, username "
+		"FROM AyuKeptPeer WHERE userId = ? "
+		"AND (accessHash != 0 OR firstName != '' OR lastName != '')");
+	query << account.userId;
+	while (query.next()) {
+		result.push_back({
+			.id = query.integer(0),
+			.accessHash = uint64(query.integer(1)),
+			.first = QString::fromUtf8(query.bytes(2)),
+			.last = QString::fromUtf8(query.bytes(3)),
+			.username = QString::fromUtf8(query.bytes(4)),
+		});
+	}
+	return result;
 }
 
 void Database::importLegacy(
 		const Account &account,
 		const std::vector<Peer> &peers) {
 	auto last = std::map<int64, int64>();
-	for (const auto userId : { account.userId, LegacyId(account) }) {
-		auto query = _ayu.query(
-			"SELECT dialogId, MAX(messageId) FROM DeletedMessage "
-			"WHERE userId = ? AND dialogId > 0 GROUP BY dialogId");
-		query << userId;
+	const auto add = [&](Connection::Query &query) {
 		while (query.next()) {
 			auto &entry = last[query.integer(0)];
 			entry = std::max(entry, query.integer(1));
 		}
+	};
+	for (const auto userId : { account.userId, LegacyId(account) }) {
+		add(_ayu.query(
+			"SELECT dialogId, MAX(messageId) FROM DeletedMessage "
+			"WHERE userId = ? AND dialogId > 0 GROUP BY dialogId")
+			<< userId);
+	}
+	if (hasCached(account)) {
+		add(_ayu.query(
+			"SELECT dialogId, MAX(messageId) FROM AyuMessageCache "
+			"WHERE userId = ? AND dialogId > 0 GROUP BY dialogId")
+			<< account.userId);
 	}
 	const auto transaction = Transaction(_own);
 	for (const auto &peer : peers) {
@@ -5112,8 +5450,9 @@ void Database::importLegacy(
 	}
 	(_own.query(
 		"INSERT OR REPLACE INTO meta(account, name, value) "
-		"VALUES(?, 'legacy', NULL)")
-		<< account.id).next();
+		"VALUES(?, 'legacy', ?)")
+		<< account.id
+		<< legacyPeersCount(account)).next();
 }
 
 bool Database::hasLegacy(const Account &account) {
@@ -5125,6 +5464,74 @@ bool Database::hasLegacy(const Account &account) {
 		"SELECT 1 FROM DeletedMessage WHERE userId = ? LIMIT 1");
 	query << LegacyId(account);
 	return _legacy.emplace(account.userId, query.next()).first->second;
+}
+
+bool Database::hasCached(const Account &account) {
+	const auto i = _cached.find(account.userId);
+	if (i != end(_cached)) {
+		return i->second;
+	}
+	const auto exists = [&] {
+		auto query = _ayu.query(
+			"SELECT 1 FROM sqlite_master WHERE type = 'table' "
+			"AND name = 'AyuMessageCache'");
+		return query.next();
+	}();
+	auto result = false;
+	if (exists) {
+		auto query = _ayu.query(
+			"SELECT 1 FROM AyuMessageCache WHERE userId = ? LIMIT 1");
+		query << account.userId;
+		result = query.next();
+	}
+	_cached.emplace(account.userId, result);
+	return result;
+}
+
+int Database::exportAbsent(
+		const Account &account,
+		int64 dialog,
+		int64 from,
+		int64 till,
+		const std::vector<int64> &present) {
+	// We don't know when they were received, but if there is the same message
+	// in our database and it wasn't marked, then it was received just now.
+	const auto absent = [&](Connection::Query &query) {
+		auto result = std::vector<int64>();
+		while (query.next()) {
+			const auto id = query.integer(0);
+			if (!Contains(present, id) && !isAlive(account, dialog, id)) {
+				result.push_back(id);
+			}
+		}
+		return result;
+	};
+	auto result = 0;
+	if (hasLegacy(account)) {
+		const auto ids = absent(_ayu.query(
+			"SELECT messageId FROM DeletedMessage "
+			"WHERE userId = ? AND dialogId = ? AND topicId = 0 "
+			"AND messageId >= ? AND messageId <= ?")
+			<< LegacyId(account)
+			<< dialog
+			<< from
+			<< till);
+		exportLegacy(account, dialog, ids);
+		result += int(ids.size());
+	}
+	if (hasCached(account)) {
+		const auto ids = absent(_ayu.query(
+			"SELECT messageId FROM AyuMessageCache "
+			"WHERE userId = ? AND dialogId = ? "
+			"AND messageId >= ? AND messageId <= ?")
+			<< account.userId
+			<< dialog
+			<< from
+			<< till);
+		exportCached(account, dialog, ids);
+		result += int(ids.size());
+	}
+	return result;
 }
 
 void Database::exportLegacy(
@@ -5154,6 +5561,62 @@ void Database::exportLegacy(
 				"DELETE FROM DeletedMessage WHERE userId = ? "
 				"AND dialogId = ? AND topicId = 0 AND messageId = ?")
 				<< LegacyId(account)
+				<< dialog
+				<< ids[i]).next();
+		}
+	}
+}
+
+void Database::exportCached(
+		const Account &account,
+		int64 dialog,
+		const std::vector<int64> &ids) {
+	const auto now = int64(base::unixtime::now());
+	const auto count = int(ids.size());
+	for (auto from = 0; from < count; from += kLegacyBatch) {
+		const auto till = std::min(from + kLegacyBatch, count);
+		const auto transaction = Transaction(_ayu);
+		for (auto i = from; i != till; ++i) {
+			// If the dates are different, it is shown as an edited one.
+			(_ayu.query(
+				"INSERT INTO DeletedMessage("
+				"userId, dialogId, groupedId, peerId, fromId, topicId, "
+				"messageId, date, flags, editDate, views, "
+				"fwdFlags, fwdFromId, fwdName, fwdDate, fwdPostAuthor, "
+				"replyFlags, replyMessageId, replyPeerId, replyTopId, "
+				"replyForumTopic, replySerialized, entityCreateDate, "
+				"text, textEntities, mediaPath, hqThumbPath, documentType, "
+				"documentSerialized, thumbsSerialized, "
+				"documentAttributesSerialized, mimeType) "
+				"SELECT userId, dialogId, groupedId, dialogId, fromId, 0, "
+				"messageId, date, flags, "
+				"CASE WHEN editDate = 0 THEN ? ELSE editDate END, views, "
+				"0, 0, '', 0, '', 0, 0, 0, 0, 0, X'', ?, "
+				"text, textEntities, mediaPath, hqThumbPath, documentType, "
+				"documentSerialized, X'', X'', mimeType "
+				"FROM AyuMessageCache "
+				"WHERE userId = ? AND messageId = ? AND dialogId = ? "
+				"AND NOT EXISTS (SELECT 1 FROM DeletedMessage "
+				"WHERE userId = ? AND dialogId = ? AND topicId = 0 "
+				"AND messageId = ?)")
+				<< now
+				<< now
+				<< account.userId
+				<< ids[i]
+				<< dialog
+				<< account.userId
+				<< dialog
+				<< ids[i]).next();
+			(_ayu.query(
+				"DELETE FROM AyuMessageCache "
+				"WHERE userId = ? AND messageId = ? AND dialogId = ? "
+				"AND EXISTS (SELECT 1 FROM DeletedMessage "
+				"WHERE userId = ? AND dialogId = ? AND topicId = 0 "
+				"AND messageId = ?)")
+				<< account.userId
+				<< ids[i]
+				<< dialog
+				<< account.userId
 				<< dialog
 				<< ids[i]).next();
 		}
